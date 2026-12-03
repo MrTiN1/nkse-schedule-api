@@ -1,6 +1,7 @@
 import { getDocumentProxy } from "unpdf";
 
 const DEFAULT_GROUP = "ОП-41-23";
+const DEFAULT_CAMPUS = 2;
 const DEFAULT_SHIFT = 2;
 const SCHEDULE_PAGE = "https://nvrnkse.gosuslugi.ru/grafik-zanyatiy/";
 
@@ -33,17 +34,19 @@ const BELLS_SHIFT1_FRIDAY = {
 };
 
 const DAYS = [
-  { key: "вс", name: "Воскресенье", re: /воскресень/i },
-  { key: "пн", name: "Понедельник", re: /понедельник/i },
-  { key: "вт", name: "Вторник", re: /вторник/i },
-  { key: "ср", name: "Среда", re: /сред[аыу]/i },
-  { key: "чт", name: "Четверг", re: /четверг/i },
-  { key: "пт", name: "Пятница", re: /пятниц/i },
-  { key: "сб", name: "Суббота", re: /[сc]уббот/i } // учитываем латинскую "C" на сайте
+  { key: "вс", name: "Воскресенье", re: /воскрес|voskres/i },
+  { key: "пн", name: "Понедельник", re: /понедельник|ponedel/i },
+  { key: "вт", name: "Вторник", re: /вторник|vtornik/i },
+  { key: "ср", name: "Среда", re: /сред[аыу]|sred/i },
+  { key: "чт", name: "Четверг", re: /четверг|chetverg/i },
+  { key: "пт", name: "Пятница", re: /пятниц|pyatni|patni/i },
+  { key: "сб", name: "Суббота", re: /[сc]уббот|subbot/i }
 ];
 
 const FETCH_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36",
+  "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "ru-RU,ru;q=0.9",
   "Cache-Control": "no-cache"
 };
 
@@ -91,19 +94,26 @@ function resolveTargetDay(dayParam, msk) {
   };
   if (q in aliases) return { dow: aliases[q], isAuto: false };
 
-  // Авторежим: после 19:15 (конец 7-й пары) показываем завтрашний день
+  // После 19:15 (конец 7-й пары) переключаемся на завтра
   const afterShift = msk.hour > 19 || (msk.hour === 19 && msk.minute >= 15);
   return { dow: afterShift ? (msk.dow + 1) % 7 : msk.dow, isAuto: true };
 }
 
+function detectDayInText(text) {
+  for (let i = 0; i < DAYS.length; i++) {
+    if (DAYS[i].re.test(text)) return i;
+  }
+  return null;
+}
+
 // ============================================
-// ПОИСК PDF ПО КОРПУСУ, СМЕНЕ И ДНЮ НЕДЕЛИ
+// ПОИСК PDF ПО БЛОКАМ «2 КОРПУС → 2 СМЕНА»
 // ============================================
 
-async function fetchText(url) {
+async function fetchText(url, timeout = 10000) {
   const res = await fetch(url, {
     headers: FETCH_HEADERS,
-    signal: AbortSignal.timeout(12000)
+    signal: AbortSignal.timeout(timeout)
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return await res.text();
@@ -120,110 +130,158 @@ function resolveURL(href, base) {
   }
 }
 
+function decodeSafe(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
 function stripTags(s) {
   return String(s || "")
+    .replace(/&nbsp;|&#160;|\u00A0/gi, " ")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function extractDirectPdfFromHtml(html, baseUrl) {
+function extractDirectPdfs(html, baseUrl) {
   const clean = String(html || "").replace(/\\\//g, "/");
+  const out = [];
+  const seen = new Set();
   const re = /(?:(?:href|src|data-url|data-href)\s*=\s*["']([^"']+\.pdf(?:\?[^"']*)?)["'])|(https?:\/\/[^\s"'<>\\]+\.pdf(?:\?[^"']*)?)|(\/netcat_files\/[^\s"'<>\\]+\.pdf(?:\?[^"']*)?)/gi;
   let m;
   while ((m = re.exec(clean)) !== null) {
     const full = resolveURL(m[1] || m[2] || m[3], baseUrl);
-    if (full && full.startsWith("https://")) return full;
+    if (full && /^https?:\/\//i.test(full) && !seen.has(full)) {
+      seen.add(full);
+      out.push(full);
+    }
   }
-  return null;
+  return out;
 }
 
-async function findShiftPdfCandidates(shift, targetDow, campusFilter) {
+async function parseSchedulePage() {
   const html = await fetchText(SCHEDULE_PAGE);
-  const body = html
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const pageTitle = titleMatch ? stripTags(titleMatch[1]) : "";
+
+  // Убираем служебные теги и &nbsp;, оставляем только <a>...</a> и чистый текст вокруг них
+  const flat = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
-    .replace(/<footer[\s\S]*?<\/footer>/gi, " ");
+    .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+    .replace(/&nbsp;|&#160;|\u00A0/gi, " ")
+    .replace(/<(?!\/?a(?:\s|>|$))[^>]+>/gi, " ");
 
-  // Собираем маркеры разделов с их позициями в HTML
+  // Собираем маркеры разделов в порядке следования на странице
   const markers = [];
   const addMarkers = (re, type, valueFn) => {
     let m;
-    while ((m = re.exec(body)) !== null) {
+    while ((m = re.exec(flat)) !== null) {
       markers.push({ index: m.index, type, value: valueFn(m) });
     }
   };
 
-  addMarkers(/(?:^|[^0-9])([12])\s*(?:-?[йы]?\s*)?корпус|корпус\s*№?\s*([12])/gi, "section", m => `campus_${m[1] || m[2]}`);
-  addMarkers(/заочн[а-я]+\s+обучен|дистанционн[а-я]+\s+обучен/gi, "section", () => "other");
-  addMarkers(/(?:^|[^0-9])([12])\s*(?:-?[яа]?\s*)?смен/gi, "shift", m => parseInt(m[1], 10));
+  addMarkers(/(?:^|[^0-9])([12])\s*корпус/gi, "campus", m => parseInt(m[1], 10));
+  addMarkers(/(?:^|[^0-9])([12])\s*смен/gi, "shift", m => parseInt(m[1], 10));
+  addMarkers(/заочн[а-яё]*\s+обучен|дистанционн[а-яё]*\s+обучен/gi, "other", () => true);
   markers.sort((a, b) => a.index - b.index);
 
-  const dayObj = DAYS[targetDow];
-  const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  const rawCandidates = [];
-
+  const entries = [];
+  const anchorRe = /<a\b[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
   let m;
-  while ((m = anchorRe.exec(body)) !== null) {
-    const url = resolveURL(m[1], SCHEDULE_PAGE);
+
+  while ((m = anchorRe.exec(flat)) !== null) {
+    const rawHref = m[1] || m[2] || m[3];
+    const url = resolveURL(rawHref, SCHEDULE_PAGE);
     if (!url) continue;
 
-    const text = stripTags(m[2]);
-    if (!dayObj.re.test(text)) continue;
+    const text = stripTags(m[4]);
+    const dow = detectDayInText(`${text} ${decodeSafe(url)}`);
+    const isPdf = /\.pdf(?:\?|$)/i.test(url);
 
-    // Определяем ближайшие предшествующие маркеры раздела и смены
-    let section = "campus_1";
-    let curShift = null;
+    // Определяем текущий корпус и смену по ближайшим маркерам выше ссылки
+    let campus = null;
+    let shift = null;
+    let isOther = false;
+
     for (const mk of markers) {
       if (mk.index > m.index) break;
-      if (mk.type === "section") {
-        section = mk.value;
-        curShift = null;
+      if (mk.type === "campus") {
+        campus = mk.value;
+        shift = null;
+        isOther = false;
       } else if (mk.type === "shift") {
-        curShift = mk.value;
+        shift = mk.value;
+      } else if (mk.type === "other") {
+        campus = null;
+        shift = null;
+        isOther = true;
       }
     }
 
-    if (section === "other") continue;
-    if (curShift !== shift) continue;
-
-    const campusNum = section === "campus_2" ? 2 : 1;
-    if (campusFilter && campusNum !== campusFilter) continue;
-
-    rawCandidates.push({
-      campus: campusNum,
-      shift: curShift,
-      text,
-      url
-    });
-  }
-
-  // Если ссылка ведёт на страницу документа (.html), добираемся до .pdf внутри неё
-  const resolved = [];
-  const seen = new Set();
-
-  for (const cand of rawCandidates) {
-    let pdfUrl = cand.url;
-    if (!/\.pdf(?:\?|$)/i.test(pdfUrl)) {
-      try {
-        const subHtml = await fetchText(pdfUrl);
-        const found = extractDirectPdfFromHtml(subHtml, pdfUrl);
-        if (found) pdfUrl = found;
-        else continue;
-      } catch {
-        continue;
-      }
-    }
-
-    if (!seen.has(pdfUrl)) {
-      seen.add(pdfUrl);
-      resolved.push({ ...cand, pdfUrl });
+    if (dow !== null || isPdf) {
+      entries.push({ campus, shift, isOther, dow, text, url, isPdf });
     }
   }
 
-  return resolved;
+  return {
+    entries,
+    pageDebug: {
+      pageTitle,
+      htmlLength: html.length,
+      markersCount: markers.length,
+      entriesFound: entries.map(e => ({
+        campus: e.campus,
+        shift: e.shift,
+        isOther: e.isOther,
+        day: e.dow !== null ? DAYS[e.dow].key : null,
+        text: e.text,
+        url: e.url
+      }))
+    }
+  };
+}
+
+async function resolvePdfUrl(entry) {
+  if (entry.isPdf) return entry.url;
+  try {
+    const subHtml = await fetchText(entry.url, 8000);
+    const pdfs = extractDirectPdfs(subHtml, entry.url);
+    return pdfs[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+function selectEntries(entries, { campus, shift, targetDow, isAuto }) {
+  // Фильтруем строго нужный корпус и смену (без заочки и дистанционки)
+  let pool = entries.filter(e =>
+    !e.isOther &&
+    e.shift === shift &&
+    (campus ? e.campus === campus : true)
+  );
+
+  // Запасной вариант, если вдруг корпус в HTML не распознался
+  if (!pool.length) {
+    pool = entries.filter(e => !e.isOther && e.shift === shift);
+  }
+  if (!pool.length) return [];
+
+  // 1. Точное совпадение дня
+  const exact = pool.filter(e => e.dow === targetDow);
+  if (exact.length) return exact;
+
+  // Если день запросили вручную (?day=пн) — не подменяем другим днём
+  if (!isAuto) return [];
+
+  // 2. В авторежиме пробуем завтра, потом послезавтра, потом последний выложенный день
+  const next1 = pool.filter(e => e.dow === (targetDow + 1) % 7);
+  if (next1.length) return next1;
+
+  const next2 = pool.filter(e => e.dow === (targetDow + 2) % 7);
+  if (next2.length) return next2;
+
+  return [pool[pool.length - 1]];
 }
 
 // ============================================
@@ -269,7 +327,6 @@ function parseLessonNum(str) {
 
 function isGroupHeaderToken(rawStr) {
   const n = normGroup(rawStr);
-  // НКСЭ: ОП-41-23, БУ-31, ПГС-21-24, ИСиП-32-23 и т.п.
   return /^[А-Я]{1,5}-\d{2}(?:-\d{2})?[А-Я]?$/.test(n) || /^[1-6]-[А-Я0-9]{1,5}-[1-9]$/.test(n);
 }
 
@@ -287,6 +344,26 @@ function buildLines(items) {
     }
   }
   return lines.map(l => l.text.replace(/\s+/g, " ").trim()).filter(Boolean);
+}
+
+function parseSequentialBlock(lines) {
+  const lessons = [];
+  let current = null;
+
+  for (const line of lines) {
+    const num = parseLessonNum(line);
+    if (num && /^(?:[1-8]|VIII|VII|VI|IV|V|III|II|I)(?:\s*пара|\s*[-–—.]|\s+)/i.test(line)) {
+      if (current) lessons.push(current);
+      const rest = line.replace(/^(?:[1-8]|VIII|VII|VI|IV|V|III|II|I)\s*(?:пара)?[\s.:–—-]*/i, "").trim();
+      current = { num, lines: rest ? [rest] : [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      lessons.push({ num: null, lines: [line] });
+    }
+  }
+  if (current) lessons.push(current);
+  return lessons;
 }
 
 async function extractGroupFromPDF(pdfBytes, groupName) {
@@ -337,7 +414,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
         debugSample = merged.slice(0, 60).map(i => ({ s: i.str, x: Math.round(i.x), y: Math.round(i.y) }));
       }
 
-      // Ищем точное совпадение группы (или токен, содержащий ОП-41-23)
       const target =
         merged.find(it => normGroup(it.str) === TARGET_NORM) ||
         merged.find(it => {
@@ -350,7 +426,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
         continue;
       }
 
-      // Дата на странице (если указана в заголовке или подвале)
       const dateRe = /(\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)|\d{2}\.\d{2}\.\d{2,4})/i;
       const dateHit = merged.find(it => dateRe.test(it.str));
       let dateText = "";
@@ -364,7 +439,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
           .trim();
       }
 
-      // Определяем ориентацию таблицы: группы в столбцах или в строках
       const horizHeaders = merged.filter(it =>
         Math.abs(it.y - target.y) <= 35 &&
         (isGroupHeaderToken(it.str) || normGroup(it.str).includes(TARGET_NORM))
@@ -379,7 +453,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
       let lessons = [];
 
       if (isColumnLayout) {
-        // === ТАБЛИЦА С ГРУППАМИ В КОЛОНКАХ ===
         let leftH = null;
         let rightH = null;
         for (const h of horizHeaders) {
@@ -395,7 +468,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
         const colLeft = leftH ? (leftH.cx + target.cx) / 2 : (target.cx - approxW / 2);
         const colRight = rightH ? (target.cx + rightH.cx) / 2 : (target.cx + approxW / 2);
 
-        // Если на странице две таблицы друг под другом, ограничиваем низ следующей шапкой групп
         const nextBand = merged.find(it =>
           it.y > target.y + 80 &&
           Math.abs(it.cx - target.cx) <= approxW * 0.6 &&
@@ -457,7 +529,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
           lessons = parseSequentialBlock(buildLines(colItems));
         }
       } else {
-        // === ТАБЛИЦА С ГРУППАМИ В СТРОКАХ / БЛОКАХ ===
         const idx = vertHeaders.findIndex(h => h === target);
         const nextGroup = vertHeaders[idx + 1];
         const yMin = target.y - 6;
@@ -470,7 +541,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
           it.y < yMax
         );
 
-        // Пробуем разложить по колонкам пар сверху, если они есть
         const topParaHeaders = merged.filter(it =>
           it.y < target.y - 5 &&
           it.x > target.x + 20 &&
@@ -510,26 +580,6 @@ async function extractGroupFromPDF(pdfBytes, groupName) {
   return { foundResult, debugSample };
 }
 
-function parseSequentialBlock(lines) {
-  const lessons = [];
-  let current = null;
-
-  for (const line of lines) {
-    const num = parseLessonNum(line);
-    if (num && /^(?:[1-8]|VIII|VII|VI|IV|V|III|II|I)(?:\s*пара|\s*[-–—.]|\s+)/i.test(line)) {
-      if (current) lessons.push(current);
-      const rest = line.replace(/^(?:[1-8]|VIII|VII|VI|IV|V|III|II|I)\s*(?:пара)?[\s.:–—-]*/i, "").trim();
-      current = { num, lines: rest ? [rest] : [] };
-    } else if (current) {
-      current.lines.push(line);
-    } else {
-      lessons.push({ num: null, lines: [line] });
-    }
-  }
-  if (current) lessons.push(current);
-  return lessons;
-}
-
 // ============================================
 // ФОРМАТИРОВАНИЕ ПОД KWGT
 // ============================================
@@ -538,7 +588,6 @@ function getBellTime(num, shift, isFriday, rawNumList) {
   if (!num) return "";
   let effectiveNum = num;
 
-  // Если в PDF 2-й смены пары пронумерованы как 1..4 вместо 4..7 — сдвигаем на +3
   if (shift === 2 && rawNumList.length && Math.max(...rawNumList) <= 4 && Math.min(...rawNumList) >= 1) {
     effectiveNum = num + 3;
   }
@@ -558,7 +607,6 @@ function buildPayload({ group, shift, campus, dayObj, pdfUrl, raw, mskTime }) {
   const lessons = (raw.lessons || []).map(item => {
     const joined = item.lines.join(" ").replace(/\s+/g, " ").trim();
 
-    // Ищем аудиторию ("ауд. 205", "каб. 14", либо просто 3-значный номер в конце строки)
     let room = "";
     const roomExplicit = joined.match(/(?:ауд|каб)\.?\s*([0-9а-яa-z/-]+)/i);
     if (roomExplicit) {
@@ -569,7 +617,6 @@ function buildPayload({ group, shift, campus, dayObj, pdfUrl, raw, mskTime }) {
       if (roomStandalone) room = roomStandalone[1];
     }
 
-    // Если в самом тексте пары уже указано время (например 13.10-14.30), забираем его
     const embeddedTime = joined.match(/\b(\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2})\b/);
 
     const cleanLines = item.lines
@@ -625,7 +672,6 @@ function buildPayload({ group, shift, campus, dayObj, pdfUrl, raw, mskTime }) {
     };
   });
 
-  // Короткая дата (если дата есть в PDF — берём её, иначе просто день недели)
   const dm = (raw.date || "").match(/(\d{1,2})\.(\d{2})/);
   const dateShort = dm ? `${dm[1].padStart(2, "0")}.${dm[2]} · ${dayObj.key}` : dayObj.name;
 
@@ -664,69 +710,69 @@ export default async function handler(req, res) {
 
   const group = String(req.query?.group || DEFAULT_GROUP).trim();
   const shift = parseInt(req.query?.shift || DEFAULT_SHIFT, 10) || DEFAULT_SHIFT;
-  const campusFilter = req.query?.campus ? parseInt(req.query.campus, 10) : null;
+  const campusRaw = String(req.query?.campus || DEFAULT_CAMPUS).toLowerCase();
+  const campus = campusRaw === "all" ? null : (parseInt(campusRaw, 10) || DEFAULT_CAMPUS);
   const debug = req.query?.debug === "1";
   const format = String(req.query?.format || "json").toLowerCase();
 
   try {
     const msk = getMoscowNow();
-    const { dow, isAuto } = resolveTargetDay(req.query?.day, msk);
+    const { dow: targetDow, isAuto } = resolveTargetDay(req.query?.day, msk);
 
-    // Если авторежим попал на воскресенье и пар нет — пробуем понедельник
-    const daysToTry = isAuto && dow === 0 ? [0, 1] : [dow];
-    const debugLog = [];
+    const { entries, pageDebug } = await parseSchedulePage();
+    const picked = selectEntries(entries, { campus, shift, targetDow, isAuto });
+    const debugLog = [{ targetDay: DAYS[targetDow].name, picked, pageDebug }];
 
-    for (const tryDow of daysToTry) {
-      const dayObj = DAYS[tryDow];
-      const candidates = await findShiftPdfCandidates(shift, tryDow, campusFilter);
-      debugLog.push({ day: dayObj.name, candidates });
+    for (const entry of picked) {
+      const pdfUrl = await resolvePdfUrl(entry);
+      if (!pdfUrl) continue;
 
-      for (const cand of candidates) {
-        const pdfRes = await fetch(cand.pdfUrl, {
-          headers: FETCH_HEADERS,
-          signal: AbortSignal.timeout(15000)
+      const pdfRes = await fetch(pdfUrl, {
+        headers: FETCH_HEADERS,
+        signal: AbortSignal.timeout(12000)
+      });
+      if (!pdfRes.ok) continue;
+
+      const pdfBytes = new Uint8Array(await pdfRes.arrayBuffer());
+      const { foundResult, debugSample } = await extractGroupFromPDF(pdfBytes, group);
+
+      if (foundResult) {
+        const actualDow = entry.dow !== null ? entry.dow : targetDow;
+        const payload = buildPayload({
+          group,
+          shift,
+          campus: entry.campus || campus || DEFAULT_CAMPUS,
+          dayObj: DAYS[actualDow],
+          pdfUrl,
+          raw: foundResult,
+          mskTime: msk.timeStr
         });
-        if (!pdfRes.ok) continue;
 
-        const pdfBytes = new Uint8Array(await pdfRes.arrayBuffer());
-        const { foundResult, debugSample } = await extractGroupFromPDF(pdfBytes, group);
-
-        if (foundResult) {
-          const payload = buildPayload({
-            group,
-            shift,
-            campus: cand.campus,
-            dayObj,
-            pdfUrl: cand.pdfUrl,
-            raw: foundResult,
-            mskTime: msk.timeStr
-          });
-
-          res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-
-          if (debug) {
-            return res.status(200).json({ ...payload, debug: { layout: foundResult.layout, debugLog, debugSample } });
-          }
-
-          if (format === "text") {
-            res.setHeader("Content-Type", "text/plain; charset=utf-8");
-            return res.status(200).send(`${payload.group} · ${payload.dateShort}\n\n${payload.text}\n\n${payload.footer}`);
-          }
-
-          return res.status(200).json(payload);
-        }
+        res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
 
         if (debug) {
-          debugLog.push({ notFoundIn: cand.pdfUrl, sample: debugSample.slice(0, 25) });
+          return res.status(200).json({ ...payload, debug: { layout: foundResult.layout, debugLog, debugSample } });
         }
+
+        if (format === "text") {
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          return res.status(200).send(`${payload.group} · ${payload.dateShort}\n\n${payload.text}\n\n${payload.footer}`);
+        }
+
+        return res.status(200).json(payload);
+      }
+
+      if (debug) {
+        debugLog.push({ notFoundIn: pdfUrl, sample: debugSample.slice(0, 30) });
       }
     }
 
     return res.status(404).json({
       ok: false,
       group,
+      campus,
       shift,
-      error: `Группа ${group} не найдена в PDF 2-й смены на выбранный день`,
+      error: `Группа ${group} не найдена (${campus || "любой"} корп., ${shift} смена)`,
       ...(debug ? { debugLog } : {})
     });
   } catch (err) {
