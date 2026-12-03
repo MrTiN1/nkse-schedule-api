@@ -1,0 +1,8 @@
+{
+  "name": "nkse-schedule-api",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "unpdf": "^2.0.0"
+  }
+}
