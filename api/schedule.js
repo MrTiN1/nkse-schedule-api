@@ -273,7 +273,7 @@ function isGroupToken(str) {
 function parseLessonNum(str) {
   const s = String(str || "").trim();
   if (!s) return null;
-  if (/^\d{1,2}[:.]\d{2}/.test(s)) return null; // это время, не номер пары
+  if (/^\d{1,2}[:.]\d{2}/.test(s)) return null;
 
   const arab = s.match(/^(?:([1-8])\s*пара|пара\s*([1-8])|([1-8])(?:\s*[-–—.)]|$))/i);
   if (arab) return parseInt(arab[1] || arab[2] || arab[3], 10);
@@ -299,7 +299,6 @@ function extractGroupFromTables(tables, groupName) {
   const TARGET_NORM = normGroup(groupName);
 
   for (const grid of tables) {
-    // Ищем ячейку с названием нашей группы
     let target = null;
     for (let r = 0; r < grid.length; r++) {
       for (let c = 0; c < (grid[r] || []).length; c++) {
@@ -316,206 +315,99 @@ function extractGroupFromTables(tables, groupName) {
 
     if (!target) continue;
 
-    // Считаем другие группы в той же строке и в том же столбце, чтобы понять ориентацию таблицы
-    const rowSeen = new Set();
-    let sameRowGroups = 0;
-    for (const cell of grid[target.row] || []) {
-      if (!cell || rowSeen.has(cell)) continue;
-      rowSeen.add(cell);
-      if (isGroupToken(cell.text)) sameRowGroups++;
+    const colStart = target.col;
+    let colEnd = target.col + target.colSpan - 1;
+
+    // Если справа примыкает колонка аудитории без заголовка группы
+    const rightHeader = (grid[target.row] || [])[colEnd + 1];
+    const rightSub = (grid[target.row + target.rowSpan] || [])[colEnd + 1];
+    if (
+      rightHeader &&
+      !rightHeader.text &&
+      rightSub &&
+      /^(?:каб|ауд)/i.test(rightSub.text)
+    ) {
+      colEnd++;
     }
 
-    const colSeen = new Set();
-    let sameColGroups = 0;
-    for (let r = 0; r < grid.length; r++) {
-      const cell = (grid[r] || [])[target.col];
-      if (!cell || colSeen.has(cell)) continue;
-      colSeen.add(cell);
-      if (isGroupToken(cell.text)) sameColGroups++;
-    }
+    const groupWidth = colEnd - colStart + 1;
+    const lessonsMap = new Map();
+    const order = [];
+    let lastNum = null;
+    const rawRowsDebug = [];
 
-    const isColumnLayout = sameRowGroups >= sameColGroups;
+    for (let r = target.row + target.rowSpan; r < grid.length; r++) {
+      const row = grid[r] || [];
 
-    if (isColumnLayout) {
-      // === ГРУППЫ В СТОЛБЦАХ ===
-      const colStart = target.col;
-      let colEnd = target.col + target.colSpan - 1;
-
-      // Если справа от группы примыкает безымянная колонка под аудиторию (каб./ауд.)
-      const rightHeader = (grid[target.row] || [])[colEnd + 1];
-      const rightSub = (grid[target.row + target.rowSpan] || [])[colEnd + 1];
-      if (
-        rightHeader &&
-        !rightHeader.text &&
-        rightSub &&
-        /^(?:каб|ауд)/i.test(rightSub.text)
-      ) {
-        colEnd++;
+      // Останавливаемся, если ниже начинается вторая шапка групп
+      const cellAtStart = row[colStart];
+      if (cellAtStart && cellAtStart.row === r && isGroupToken(cellAtStart.text)) {
+        break;
       }
 
-      const lessonsMap = new Map();
-      const order = [];
-      let lastNum = null;
-      let rawRowsDebug = [];
+      // Ищем номер пары и время в левых столбцах
+      let rowNum = null;
+      let rowTime = "";
+      for (let c = 0; c < Math.min(colStart, 4); c++) {
+        const leftCell = row[c];
+        if (!leftCell || !leftCell.text) continue;
+        const n = parseLessonNum(leftCell.text);
+        if (n !== null && rowNum === null) rowNum = n;
+        const tm = leftCell.text.match(/\b(\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2})\b/);
+        if (tm && !rowTime) rowTime = tm[1];
+      }
 
-      for (let r = target.row + target.rowSpan; r < grid.length; r++) {
-        const row = grid[r] || [];
+      // Строки без номера пары (преподаватель, аудитория, время) относятся к текущей паре (lastNum)
+      const isNewLesson = rowNum !== null && rowNum !== lastNum;
+      const effectiveNum = rowNum !== null ? rowNum : lastNum;
 
-        // Если ниже начинается вторая шапка групп — останавливаемся
-        const cellAtStart = row[colStart];
-        if (cellAtStart && cellAtStart.row === r && isGroupToken(cellAtStart.text)) {
-          break;
+      const parts = [];
+      const seenInRow = new Set();
+      for (let c = colStart; c <= colEnd; c++) {
+        const cell = row[c];
+        if (!cell || seenInRow.has(cell)) continue;
+        seenInRow.add(cell);
+
+        // Пропускаем сквозные строки-подвалы на всю ширину таблицы
+        if (cell.colSpan > groupWidth + 2) continue;
+
+        // Не дублируем объединённую по вертикали ячейку внутри той же пары
+        if (cell.row !== r && !isNewLesson) continue;
+
+        if (cell.lines.length) {
+          parts.push(...cell.lines);
         }
+      }
 
-        // Ищем номер пары в левых столбцах (до нашей группы)
-        let rowNum = null;
-        let rowTime = "";
-        for (let c = 0; c < Math.min(colStart, 4); c++) {
-          const leftCell = row[c];
-          if (!leftCell || !leftCell.text) continue;
-          const n = parseLessonNum(leftCell.text);
-          if (n !== null && rowNum === null) rowNum = n;
-          const tm = leftCell.text.match(/\b(\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2})\b/);
-          if (tm && !rowTime) rowTime = tm[1];
-        }
-
-        // Собираем текст ячеек в диапазоне нашей группы (только уникальные origin-ячейки)
-        const parts = [];
-        const seenInRow = new Set();
-        for (let c = colStart; c <= colEnd; c++) {
-          const cell = row[c];
-          if (!cell || seenInRow.has(cell)) continue;
-          seenInRow.add(cell);
-
-          // Чтобы объединённая по вертикали ячейка (rowSpan > 1) не дублировалась в каждой подстроке,
-          // берём её на первой строке своего диапазона, либо если у неё новый номер пары
-          if (cell.row !== r && rowNum === lastNum) continue;
-
-          if (cell.lines.length) {
-            parts.push(...cell.lines);
-          }
-        }
-
-        // Пропускаем подзаголовки вроде "Предмет" / "Ауд."
-        const joinedRow = parts.join(" ").trim();
-        if (/^(?:предмет|дисциплина|преподаватель|ауд\.?|каб\.?|\s)+$/i.test(joinedRow)) {
-          continue;
-        }
-
-        if (parts.length) {
-          rawRowsDebug.push({ r, rowNum, rowTime, parts });
-          const key = rowNum !== null ? `p_${rowNum}` : `r_${r}`;
-          if (!lessonsMap.has(key)) {
-            lessonsMap.set(key, { num: rowNum, timeHint: rowTime, lines: [] });
-            order.push(key);
-          }
-          const bucket = lessonsMap.get(key);
-          if (rowTime && !bucket.timeHint) bucket.timeHint = rowTime;
-          for (const line of parts) {
-            if (!bucket.lines.includes(line)) bucket.lines.push(line);
-          }
-        }
-
+      const joinedRow = parts.join(" ").trim();
+      if (/^(?:предмет|дисциплина|преподаватель|ауд\.?|каб\.?|\s)+$/i.test(joinedRow)) {
         if (rowNum !== null) lastNum = rowNum;
+        continue;
       }
 
-      return {
-        layout: "columns",
-        target: { row: target.row, col: colStart, colEnd, text: target.text },
-        lessons: order.map(k => lessonsMap.get(k)),
-        rawRowsDebug
-      };
-    } else {
-      // === ГРУППЫ В СТРОКАХ ===
-      const rowStart = target.row;
-      let rowEnd = target.row + target.rowSpan - 1;
-
-      // Расширяем блок вниз, если группа занимает несколько строк без rowSpan
-      while (rowEnd + 1 < grid.length) {
-        const nextCell = (grid[rowEnd + 1] || [])[target.col];
-        if (nextCell && nextCell.text && isGroupToken(nextCell.text)) break;
-        if (nextCell && nextCell.text && nextCell !== target) break;
-        rowEnd++;
-      }
-
-      // Ищем номера пар в строках шапки выше target.row
-      const paraCols = [];
-      for (let c = target.col + target.colSpan; c < (grid[rowStart] || []).length; c++) {
-        for (let r = Math.max(0, rowStart - 3); r < rowStart; r++) {
-          const hdr = (grid[r] || [])[c];
-          if (!hdr) continue;
-          const n = parseLessonNum(hdr.text);
-          if (n !== null) {
-            paraCols.push({ col: c, num: n });
-            break;
-          }
+      if (parts.length) {
+        rawRowsDebug.push({ r, rowNum, effectiveNum, rowTime, parts });
+        const key = effectiveNum !== null ? `p_${effectiveNum}` : `r_${r}`;
+        if (!lessonsMap.has(key)) {
+          lessonsMap.set(key, { num: effectiveNum, timeHint: rowTime, lines: [] });
+          order.push(key);
+        }
+        const bucket = lessonsMap.get(key);
+        if (rowTime && !bucket.timeHint) bucket.timeHint = rowTime;
+        for (const line of parts) {
+          if (!bucket.lines.includes(line)) bucket.lines.push(line);
         }
       }
 
-      const lessonsMap = new Map();
-      const order = [];
-      const rawRowsDebug = [];
-
-      if (paraCols.length >= 2) {
-        for (const pc of paraCols) {
-          const lines = [];
-          const seen = new Set();
-          for (let r = rowStart; r <= rowEnd; r++) {
-            const cell = (grid[r] || [])[pc.col];
-            if (!cell || seen.has(cell)) continue;
-            seen.add(cell);
-            lines.push(...cell.lines);
-          }
-          if (lines.length) {
-            rawRowsDebug.push({ col: pc.col, num: pc.num, lines });
-            const key = `p_${pc.num}`;
-            if (!lessonsMap.has(key)) {
-              lessonsMap.set(key, { num: pc.num, timeHint: "", lines: [] });
-              order.push(key);
-            }
-            lessonsMap.get(key).lines.push(...lines);
-          }
-        }
-      } else {
-        // В строках группы в одной из соседних колонок указан номер пары
-        for (let r = rowStart; r <= rowEnd; r++) {
-          const row = grid[r] || [];
-          let num = null;
-          const parts = [];
-          const seen = new Set();
-
-          for (let c = target.col + target.colSpan; c < row.length; c++) {
-            const cell = row[c];
-            if (!cell || seen.has(cell)) continue;
-            seen.add(cell);
-            if (!cell.text) continue;
-            const parsed = parseLessonNum(cell.text);
-            if (num === null && parsed !== null && cell.text.length <= 8) {
-              num = parsed;
-            } else {
-              parts.push(...cell.lines);
-            }
-          }
-
-          if (parts.length) {
-            rawRowsDebug.push({ r, num, parts });
-            const key = num !== null ? `p_${num}` : `r_${r}`;
-            if (!lessonsMap.has(key)) {
-              lessonsMap.set(key, { num, timeHint: "", lines: [] });
-              order.push(key);
-            }
-            lessonsMap.get(key).lines.push(...parts);
-          }
-        }
-      }
-
-      return {
-        layout: "rows",
-        target: { row: rowStart, rowEnd, col: target.col, text: target.text },
-        lessons: order.map(k => lessonsMap.get(k)),
-        rawRowsDebug
-      };
+      if (rowNum !== null) lastNum = rowNum;
     }
+
+    return {
+      layout: "columns",
+      target: { row: target.row, col: colStart, colEnd, text: target.text },
+      lessons: order.map(k => lessonsMap.get(k)),
+      rawRowsDebug
+    };
   }
 
   return null;
@@ -529,7 +421,6 @@ function getBellTime(num, shift, isFriday, rawNumList) {
   if (!num) return "";
   let effectiveNum = num;
 
-  // Если во 2-й смене пары пронумерованы как 1..4 вместо 4..7 — сдвигаем на +3
   if (shift === 2 && rawNumList.length && Math.max(...rawNumList) <= 4 && Math.min(...rawNumList) >= 1) {
     effectiveNum = num + 3;
   }
@@ -558,6 +449,17 @@ function formatShortDate(dateFull, dayObj) {
   return dayObj.name;
 }
 
+function matchTeacherLine(line) {
+  // «Гонская О М», «Гонская О.М.», «Гонская О. М.»
+  const m = line.match(
+    /^([А-ЯЁA-Z][а-яёa-z]+(?:-[А-ЯЁA-Z][а-яёa-z]+)?)\s+([А-ЯЁA-Z])\.?\s+([А-ЯЁA-Z])\.?$/
+  ) || line.match(
+    /^([А-ЯЁA-Z][а-яёa-z]+(?:-[А-ЯЁA-Z][а-яёa-z]+)?)\s+([А-ЯЁA-Z])\.\s*([А-ЯЁA-Z])\.?$/
+  );
+  if (!m) return null;
+  return `${m[1]} ${m[2]}.${m[3]}.`;
+}
+
 function buildPayload({ group, campus, shift, dayObj, pageUrl, dateFull, extracted, mskTime }) {
   const isFriday = dayObj.key === "пт";
   const rawNums = (extracted.lessons || []).map(l => l.num).filter(Boolean);
@@ -565,51 +467,45 @@ function buildPayload({ group, campus, shift, dayObj, pageUrl, dateFull, extract
   const lessons = (extracted.lessons || []).map(item => {
     const joined = item.lines.join(" ").replace(/\s+/g, " ").trim();
 
-    let room = "";
-    const roomExplicit = joined.match(/(?:ауд|каб)\.?\s*([0-9а-яa-z/-]+)/i);
-    if (roomExplicit) {
-      room = roomExplicit[1];
-    } else {
-      for (let i = item.lines.length - 1; i >= 0; i--) {
-        const m = item.lines[i].match(/^(?:[а-я]?\d{2,3}[а-яa-z]?|спортзал|с\/з|акт\.?\s*зал|маст\.?\s*\d*)$/i);
-        if (m) {
-          room = m[0];
-          break;
-        }
-      }
-    }
+    const rooms = [];
+    const teachers = [];
+    const subjectParts = [];
 
     const embeddedTime = (item.timeHint || joined).match(/\b(\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2})\b/);
 
-    const cleanLines = item.lines
-      .map(l => l
-        .replace(/(?:ауд|каб)\.?\s*[0-9а-яa-z/-]+/gi, "")
+    for (const rawLine of item.lines) {
+      const line = rawLine
         .replace(/\b\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}\b/g, "")
-        .trim()
-      )
-      .filter(l => l && (!room || l.toLowerCase() !== room.toLowerCase()));
+        .trim();
+      if (!line) continue;
 
-    let teacher = "";
-    const subjectParts = [];
-
-    for (let i = 0; i < cleanLines.length; i++) {
-      const line = cleanLines[i];
-      const next = cleanLines[i + 1] || "";
-
-      if (/^[А-ЯЁA-Z][а-яёa-z-]+\s+[А-ЯЁA-Z]\.\s*[А-ЯЁA-Z]\.?$/.test(line)) {
-        teacher = line;
-      } else if (
-        /^[А-ЯЁA-Z][а-яёa-z-]+$/.test(line) &&
-        /^[А-ЯЁA-Z]\.\s*[А-ЯЁA-Z]\.?$/.test(next)
-      ) {
-        teacher = line + " " + next;
-        i++;
-      } else {
-        subjectParts.push(line);
+      // 1. Аудитория отдельной ячейкой (А301, Б205, 314, спортзал, с/з...)
+      if (/^(?:(?:ауд|каб)\.?\s*)?(?:[а-яa-z]?\d{2,3}[а-яa-z]?|спортзал|с\/з|акт\.?\s*зал|маст\.?\s*\d*|б\/з)$/i.test(line)) {
+        const cleanRoom = line.replace(/^(?:ауд|каб)\.?\s*/i, "").trim();
+        if (cleanRoom && !rooms.includes(cleanRoom)) rooms.push(cleanRoom);
+        continue;
       }
+
+      // 2. Преподаватель (с точками или без точек)
+      const teacherFormatted = matchTeacherLine(line);
+      if (teacherFormatted) {
+        if (!teachers.includes(teacherFormatted)) teachers.push(teacherFormatted);
+        continue;
+      }
+
+      // 3. Предмет (если внутри строки прилипло «ауд. 301» — вытаскиваем)
+      const inlineRoom = line.match(/(?:ауд|каб)\.?\s*([0-9а-яa-z/-]+)/i);
+      if (inlineRoom && !rooms.includes(inlineRoom[1])) {
+        rooms.push(inlineRoom[1]);
+      }
+
+      const cleanedSubj = line.replace(/(?:ауд|каб)\.?\s*[0-9а-яa-z/-]+/gi, "").trim();
+      if (cleanedSubj) subjectParts.push(cleanedSubj);
     }
 
-    const subject = (subjectParts.join(" ") || joined)
+    const room = rooms.join(" / ");
+    const teacher = teachers.join(" / ");
+    const subject = (subjectParts.join(" / ") || joined)
       .replace(/\s+/g, " ")
       .replace(/\.$/, "")
       .trim();
@@ -650,7 +546,7 @@ function buildPayload({ group, campus, shift, dayObj, pageUrl, dateFull, extract
     dateShort,
     footer,
     updated: mskTime,
-    pdfUrl: pageUrl, // ссылка на страницу расписания для клика по виджету
+    pdfUrl: pageUrl,
     count: lessons.length,
     text,
     lessons
@@ -674,7 +570,6 @@ export default async function handler(req, res) {
     const msk = getMoscowNow();
     const { dow: targetDow, isAuto } = resolveTargetDay(req.query?.day, msk);
 
-    // В авторежиме, если выпало воскресенье и там пусто — автоматически проверяем понедельник
     const daysToTry = isAuto && targetDow === 0 ? [0, 1] : [targetDow];
     const debugLog = [];
 
@@ -731,11 +626,7 @@ export default async function handler(req, res) {
         day: dayObj.name,
         url: fetched.url,
         encoding: fetched.encoding,
-        tablesCount: tables.length,
-        tablePreview: tables[0]
-          ? tables[0].slice(0, 8).map(row => row.slice(0, 10).map(c => c ? c.text : ""))
-          : [],
-        textSnippet: htmlCellToLines(fetched.html).slice(0, 25)
+        tablesCount: tables.length
       });
     }
 
