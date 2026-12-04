@@ -92,7 +92,7 @@ function resolveTargetDay(dayParam, msk) {
   if (q in aliases) return { dow: aliases[q], isAuto: false };
 
   // После 19:15 (конец 7-й пары) показываем завтрашний день
-  const afterShift = msk.hour > 19 || (msk.hour === 19 && msk.minute >= 15);
+  const afterShift = msk.hour > 18 || (msk.hour === 19 && msk.minute >= 30);
   return { dow: afterShift ? (msk.dow + 1) % 7 : msk.dow, isAuto: true };
 }
 
